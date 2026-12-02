@@ -2,51 +2,27 @@
 # -*- coding: utf-8 -*-
 """
 LA-(U-Th)/He overdispersion model
-============================================
+==================================================================================
 
-This script:
 
-- reads one Excel worksheet with one analysis per row;
-- defines the target as ``measured age - reference age``;
-- excludes the age, age uncertainty, identifiers, and specified parent/daughter
-  concentrations from the predictors;
-- calculates repeated K-fold out-of-fold (OOF) predictions and performance;
-- reports permutation importance, bootstrap stability, optional OOF SHAP values,
-  leave-one-group-out (LOGO) results, and a shuffled-target null model;
-- writes a compact results workbook plus an OOF plot, a SHAP plot, a correlation
-  plot, and partial-dependence plots for the strongest predictors.
+Notes:
+--------------------------
+- 4He, 238U, and 232Th define the date and are excluded to prevent target
+  leakage.
+- 147Sm is kept. Its contribution to the 4He budget of FCT zircon is
+  negligible (below detection in ~60% of the spots), so it cannot be used to
+  correct dates through the age equation and serves only as an inclusion
+  indicator.
+- He pit volume is kept in the full model. Unlike 4He, U, and Th, pit volume
+  alone does not define the date; it can only predict the age residual if
+  volume-related errors exist. The variant ``no_pit_volume`` tests whether it
+  masks other predictors.
+- Correlated predictors share information. Permutation importance then
+  underestimates each member, and SHAP may split credit between them. A
+  group-level LOGO analysis is therefore reported.
 
-How to run
-----------
-1. Install dependencies:
-   ``pip install numpy pandas matplotlib scipy scikit-learn openpyxl shap``
-   SHAP is optional; all other analyses run without it.
-2. Edit USER SETTINGS below. For a different dataset, check the workbook,
-   worksheet, age column, uncertainty column, reference age, and exclusions.
-3. Add identifiers and variables used directly in the age calculation to
-   ``EXCLUDE_COLUMNS_EXACT`` to prevent target leakage.
-4. Edit ``GROUP_COLUMNS`` when different column names are used. Unmatched
-   predictors remain in the model and are assigned to ``Other``.
-5. Run: ``python ML_Overdispersion_Model_simplified.py``
+Full code runs in ~60 min on the FCT dataset
 
-Main functions
---------------
-- ``coerce_input_types`` standardizes numeric and datetime columns.
-- ``build_pipeline`` creates preprocessing and the gradient-boosted model.
-- ``repeated_oof`` produces repeated out-of-fold predictions.
-- ``holdout_importance`` and ``bootstrap_stability`` rank and test predictors.
-- ``raw_shap_oof`` computes optional out-of-fold SHAP contributions.
-- ``logo_analysis`` evaluates predictor groups by leave-one-group-out refits.
-- ``null_model`` repeats key checks after shuffling the target.
-- ``main`` reads the workbook, runs the analysis, and writes the outputs.
-
-Input notes
------------
-- Numeric, datetime, and categorical predictors are supported.
-- Missing predictor values are imputed inside each training fold.
-- Set ``AGE_UNC_COL = None`` if no uncertainty column is available.
-- If the uncertainty-column name contains ``%`` or ``percent``, uncertainty is
-  converted to Ma for reporting only.
 """
 
 import os
@@ -54,9 +30,12 @@ import re
 import warnings
 from datetime import date, datetime
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import sklearn
 from pandas.api.types import is_datetime64_any_dtype, is_numeric_dtype
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
@@ -79,13 +58,39 @@ except Exception:
 # =============================================================================
 # USER SETTINGS
 # =============================================================================
-INPUT_XLSX = "zFCT4_AGES_Results_Weighted.xlsx"
-SHEET_NAME = None                 # None = first worksheet
-AGE_COL = "Date (Ma)"
-AGE_UNC_COL = "Date Uncertainty (Ma)"  # None if unavailable
+INPUT_XLSX = "Ehrenfels_LA-UThHe_Supplement.xlsx"
+SHEET_NAME = "S1 FCT LA-(U-Th)He"
+ID_COL = "Analysis"
+FILTER_COLUMN = "Used in ML model"   # None = use all rows
+FILTER_VALUE = "yes"
 REF_AGE_MA = 28.30
 TARGET_COL = "resid_signed_ref_ma"
+TARGET_LABEL = "Age residual (Ma)"
 OUT_DIR = "ml_overdispersion_results"
+
+# Model variants. Each variant uses its own date column and may drop predictors.
+# A variant is skipped (with a message) if its date column is missing or empty.
+VARIANTS = {
+    "main": {
+        "age_col": "Date (Ma)",
+        "age_unc_col": "Date uncertainty, 1σ (Ma)",
+        "drop_predictors": [],
+        "description": "Full model: oxide normalization + depth weighting, all 33 predictors",
+    },
+    "no_pit_volume": {
+        "age_col": "Date (Ma)",
+        "age_unc_col": "Date uncertainty, 1σ (Ma)",
+        "drop_predictors": ["He pit volume (µm³)", "He pit depth (µm)"],
+        "description": "Full model without He pit volume and He pit depth (31 predictors)",
+    },
+    "no_depth_weighting": {
+        "age_col": "Date, oxide normalization without depth weighting (Ma)",
+        "age_unc_col": None,
+        "drop_predictors": [],
+        "description": "Dates without parent-source depth weighting, all 33 predictors",
+    },
+}
+RUN_VARIANTS = ["main", "no_pit_volume", "no_depth_weighting"]
 
 RANDOM_STATE = 0
 N_COMPUTE_THREADS = 1
@@ -100,8 +105,19 @@ STABILITY_SUBSAMPLE_FRAC = 0.5
 STABILITY_THRESHOLD = 0.6
 N_REPEATS_PI_STABILITY = 10
 
+N_LOGO_REPEATS = 5            # repeated partitions for LOGO (paired comparison)
+
 RUN_NULL_MODEL = True
 N_NULL_SHUFFLES = 2
+
+# Hyperparameter sensitivity (run for the first variant in RUN_VARIANTS only)
+RUN_HYPERPARAMETER_SENSITIVITY = True
+HYPERPARAMETER_SETS = [
+    {"label": "Study settings", "max_depth": 6, "learning_rate": 0.05, "max_iter": 900},
+    {"label": "scikit-learn defaults", "max_depth": None, "learning_rate": 0.1, "max_iter": 100},
+    {"label": "Shallow trees", "max_depth": 3, "learning_rate": 0.05, "max_iter": 900},
+    {"label": "Faster learning", "max_depth": 6, "learning_rate": 0.1, "max_iter": 300},
+]
 
 N_TOP_PDP = 4
 N_TOP_SHAP = 20
@@ -111,85 +127,74 @@ MAX_CATS_BAR = 50
 CORR_METHOD = "spearman"
 MIN_NUMERIC_FRAC = 0.85
 SHAP_BACKGROUND_MAX = 80
-PRINT_COLUMNS = False
 
 HGB_MAX_DEPTH = 6
 HGB_LEARNING_RATE = 0.05
 HGB_MAX_ITER = 900
 
-
-EXCLUDE_COLUMNS_EXACT = [
-    "Analysis Name",
-    "4He (nmol/g)",
-    "Th232 Conc (ppm)",
-    "U238 Conc (ppm)",
+# Explicit predictor list (33). Order matters for exact reproducibility.
+PREDICTORS = [
+    "Time of He analysis", "QMS baseline (A)", "40Ar signal (A)",
+    "He pit depth (µm)", "He pit volume (µm³)", "He pit volume uncertainty (%)",
+    "ICP-MS pit depth (µm)", "Time of ICP-MS analysis",
+    "27Al (µg/g)", "29Si (wt%)", "42Ca (µg/g)", "49Ti (µg/g)", "57Fe (µg/g)",
+    "91Zr (µg/g)", "147Sm (µg/g)", "178Hf (wt%)", "208Pb (µg/g)",
+    "Zircon phase (%)", "Apatite phase (%)", "Rutile phase (%)", "Al phase (%)",
+    "Fe phase (%)", "Excess SiO2 (%)",
+    "U zoning magnitude", "U zoning erraticness", "Th zoning magnitude",
+    "Th zoning erraticness", "Ca zoning magnitude", "Ca zoning erraticness",
+    "206Pb/238U age (Ma)", "207Pb/235U age (Ma)",
+    "U/Pb age zoning magnitude", "U/Pb age zoning erraticness",
 ]
 
+# Quantities that define the date. They must never be predictors.
+LEAKAGE_COLUMNS = [
+    "4He (nmol/g)",
+    "238U, depth-weighted (µg/g)", "238U, 29Si internal standard (µg/g)",
+    "238U, 91Zr internal standard (µg/g)",
+    "238U, oxide normalization without depth weighting (µg/g)",
+    "232Th, depth-weighted (µg/g)", "232Th, 29Si internal standard (µg/g)",
+    "232Th, 91Zr internal standard (µg/g)",
+    "232Th, oxide normalization without depth weighting (µg/g)",
+    "U/Th, depth-weighted", "U/Th, 29Si internal standard",
+    "U/Th, 91Zr internal standard", "U/Th, oxide normalization without depth weighting",
+]
+
+INPUT_RENAME = {
+    "147Sm, depth-weighted (µg/g)": "147Sm (µg/g)",
+}
 
 GROUP_COLUMNS = {
-    "Time/Session": ["Time of He Analysis", "Time of ICPMS Analysis"],
-    "Geometry/Ablation": [
-        "He Pit Depth (µm)", "He Pit Volume (µm3)",
-        "He Pit Volume Uncertainty (%)", "ICPMS Pit Depth (µm)",
+    "Time/session": ["Time of He analysis", "Time of ICP-MS analysis"],
+    "Geometry/ablation": [
+        "He pit depth (µm)", "He pit volume (µm³)",
+        "He pit volume uncertainty (%)", "ICP-MS pit depth (µm)",
     ],
-    "Quad / He signals": ["Baseline (A)", "40Ar (A)", "4He (nmol/g)"],
-    "ICPMS Chemistry": [
-        "Al27 Conc (ppm)", "Si29 Conc (%)", "Ca42 Conc (ppm)",
-        "Ti49 Conc (ppm)", "Fe57 Conc (ppm)", "Zr91 Conc (%)",
-        "Sm147 Conc (ppm)", "Hf178 Conc (%)", "Pb208 Conc (ppm)",
-        "Th232 Conc (ppm)", "U238 Conc (ppm)",
+    "QMS/He signals": ["QMS baseline (A)", "40Ar signal (A)"],
+    "ICP-MS chemistry": [
+        "27Al (µg/g)", "29Si (wt%)", "42Ca (µg/g)", "49Ti (µg/g)", "57Fe (µg/g)",
+        "91Zr (µg/g)", "147Sm (µg/g)", "178Hf (wt%)", "208Pb (µg/g)",
     ],
-    "Mineralogy Fractions": [
-        "Zircon (%)", "Apatite (%)", "Rutile (%)", "Al Phase (%)",
-        "Fe Phase (%)", "Excess SiO2 (%)",
+    "Mineralogy fractions": [
+        "Zircon phase (%)", "Apatite phase (%)", "Rutile phase (%)",
+        "Al phase (%)", "Fe phase (%)", "Excess SiO2 (%)",
     ],
     "Zonation": [
-        "U Zoning Magnitude", "U Zoning Erraticness",
-        "Th Zoning Magnitude", "Th Zoning Erraticness",
-        "Ca Zoning Magnitude", "Ca Zoning Erraticness",
+        "U zoning magnitude", "U zoning erraticness",
+        "Th zoning magnitude", "Th zoning erraticness",
+        "Ca zoning magnitude", "Ca zoning erraticness",
     ],
-    "U-Pb Context": [
-        "206Pb/238U Age (Ma)", "207Pb/235U Age (Ma)",
-        "U/Pb Age Zoning Magnitude", "U/Pb Age Zoning Erraticness",
+    "U-Pb context": [
+        "206Pb/238U age (Ma)", "207Pb/235U age (Ma)",
+        "U/Pb age zoning magnitude", "U/Pb age zoning erraticness",
     ],
 }
 
 
 def assign_group(column):
-    """Assign a raw predictor to a reporting group."""
-    column = str(column).strip()
     for group, names in GROUP_COLUMNS.items():
         if column in names:
             return group
-
-    low = column.lower()
-    if any(x in low for x in ["timestamp", "date and time", "time of"]):
-        return "Time/Session"
-    if (("pit" in low and any(x in low for x in ["depth", "diameter", "volume"]))
-            or "alpha distance" in low or "icpms pit" in low):
-        return "Geometry/Ablation"
-    if "background" in low:
-        chemistry = ["si29", "ca42", "zr96", "zr91", "ti49", "sm147",
-                     "hf178", "pb", "u23", "th23", "icp", "al27", "fe57"]
-        return "ICPMS Background" if any(x in low for x in chemistry) else "Quad / He signals"
-    if any(x in low for x in ["2he", "3he", "4he", "40ar", "baseline (a)"]):
-        return "Quad Signal Uncertainty" if ("unc" in low or "%" in low) else "Quad / He signals"
-    if "unc" in low or "uncertainty" in low:
-        if "date" in low:
-            return "Age Uncertainty"
-        if "pit" in low or "volume" in low:
-            return "Geometry/Ablation"
-        chemistry = ["si", "ca", "ti", "zr", "sm", "hf", "pb", "u23",
-                     "th23", "icp", "al", "fe"]
-        return "ICPMS Signal Uncertainty" if any(x in low for x in chemistry) else "Quad Signal Uncertainty"
-    if any(x in low for x in ["zircon", "apatite", "rutile", "phase", "excess sio", "_pct"]):
-        return "Mineralogy Fractions"
-    if any(x in low for x in ["u/pb", "u-pb", "upb", "206pb", "207pb", "238u", "235u"]):
-        return "U-Pb Context"
-    if any(x in low for x in ["zoning", "roughness", "amplitude", "erraticness", "magnitude"]):
-        return "Zonation"
-    if "conc" in low or "ppm" in low:
-        return "ICPMS Chemistry"
     return "Other"
 
 
@@ -201,27 +206,24 @@ def safe_name(value):
             or "output")
 
 
-def coerce_input_types(df, excluded):
+def coerce_input_types(df, columns):
     """Convert mostly numeric object columns and recognizable datetime columns."""
     df = df.copy()
-    for column in df.columns:
-        if column in excluded or df[column].dtype != "object":
+    for column in columns:
+        if df[column].dtype != "object":
             continue
         nonempty = df[column].notna().sum()
         if nonempty == 0:
             continue
-
         numeric = pd.to_numeric(df[column], errors="coerce")
         if numeric.notna().sum() / nonempty >= MIN_NUMERIC_FRAC:
             df[column] = numeric.astype(float)
             continue
-
         sample = df[column].dropna().iloc[:100]
         actual_dates = np.mean([
             isinstance(v, (datetime, date, pd.Timestamp, np.datetime64)) for v in sample
         ]) if len(sample) else 0
-        name_hint = any(x in column.lower() for x in ["timestamp", "date and time", "time of"])
-        if actual_dates >= 0.5 or name_hint:
+        if actual_dates >= 0.5 or "time of" in column.lower():
             parsed = pd.to_datetime(df[column], errors="coerce")
             if parsed.notna().sum() / nonempty >= 0.85:
                 df[column] = parsed
@@ -233,14 +235,15 @@ def datetimes_to_seconds(X):
     for column in X.columns:
         if is_datetime64_any_dtype(X[column]):
             dt = pd.to_datetime(X[column], errors="coerce")
-            values = dt.astype("int64").astype(float) / 1e9
+            values = (dt - pd.Timestamp("1970-01-01")).dt.total_seconds()
             values.loc[dt.isna()] = np.nan
-            X[column] = values
+            X[column] = values.astype(float)
     return X
 
 
-def build_pipeline(X):
+def build_pipeline(X, params=None):
     """Return model-ready X and the HistGradientBoosting pipeline."""
+    params = params or {}
     X = datetimes_to_seconds(X)
     numeric = [c for c in X.columns if is_numeric_dtype(X[c])]
     categorical = [c for c in X.columns if c not in numeric]
@@ -258,12 +261,11 @@ def build_pipeline(X):
         ]), categorical))
     if not transformers:
         raise ValueError("No usable predictors remain.")
-
     pre = ColumnTransformer(transformers, remainder="drop")
     model = HistGradientBoostingRegressor(
-        max_depth=HGB_MAX_DEPTH,
-        learning_rate=HGB_LEARNING_RATE,
-        max_iter=HGB_MAX_ITER,
+        max_depth=params.get("max_depth", HGB_MAX_DEPTH),
+        learning_rate=params.get("learning_rate", HGB_LEARNING_RATE),
+        max_iter=params.get("max_iter", HGB_MAX_ITER),
         random_state=RANDOM_STATE,
     )
     return X, Pipeline([("pre", pre), ("model", model)])
@@ -322,9 +324,9 @@ def repeat_metrics(y, predictions):
         rows.append({
             "Repeat": repeat,
             "OOF variance explained": variance_explained(y, pred),
-            "Observed scaled MAD (Ma)": observed_mad,
-            "Unexplained scaled MAD (Ma)": unexplained_mad,
-            "Scaled MAD reduction (%)": reduction,
+            "Observed σMAD (Ma)": observed_mad,
+            "Unexplained σMAD (Ma)": unexplained_mad,
+            "σMAD reduction (%)": reduction,
             "MAE (Ma)": float(np.mean(np.abs(unexplained))),
         })
     return pd.DataFrame(rows)
@@ -333,25 +335,20 @@ def repeat_metrics(y, predictions):
 def performance_table(real, null=None):
     rows = []
     metrics = [
-        ("Observed scaled MAD (Ma)", "Observed scaled MAD (Ma)", 1),
+        ("Observed σMAD (Ma)", "Observed σMAD (Ma)", 1),
         ("OOF variance explained (%)", "OOF variance explained", 100),
-        ("Unexplained scaled MAD (Ma)", "Unexplained scaled MAD (Ma)", 1),
-        ("Scaled MAD reduction (%)", "Scaled MAD reduction (%)", 1),
+        ("Unexplained σMAD (Ma)", "Unexplained σMAD (Ma)", 1),
+        ("σMAD reduction (%)", "σMAD reduction (%)", 1),
         ("Mean absolute error (Ma)", "MAE (Ma)", 1),
     ]
     for label, column, factor in metrics:
         rv = real[column] * factor
-        row = {
-            "Metric": label,
-            "Real mean": rv.mean(),
-            "Real SD": rv.std(ddof=1) if len(rv) > 1 else 0.0,
-        }
+        row = {"Metric": label, "Real mean": rv.mean(),
+               "Real SD": rv.std(ddof=1) if len(rv) > 1 else 0.0}
         if null is not None:
             nv = null[column] * factor
-            row.update({
-                "Null mean": nv.mean(),
-                "Null SD": nv.std(ddof=1) if len(nv) > 1 else 0.0,
-            })
+            row.update({"Null mean": nv.mean(),
+                        "Null SD": nv.std(ddof=1) if len(nv) > 1 else 0.0})
         else:
             row.update({"Null mean": np.nan, "Null SD": np.nan})
         rows.append(row)
@@ -367,8 +364,7 @@ def holdout_importance(pipeline, X, y, seed):
     )
     fitted = clone(pipeline).fit(X_train, y_train)
     result = permutation_importance(
-        fitted, X_test, y_test, n_repeats=N_REPEATS_PI,
-        random_state=seed, scoring="r2"
+        fitted, X_test, y_test, n_repeats=N_REPEATS_PI, random_state=seed, scoring="r2"
     )
     table = pd.DataFrame({
         "Feature": X.columns,
@@ -379,7 +375,7 @@ def holdout_importance(pipeline, X, y, seed):
 
 
 def bootstrap_stability(pipeline, X, y, n_bootstrap, seed):
-    """Fraction of bootstrap refits in which raw-feature PI is positive."""
+    """Fraction of half-sample refits in which raw-feature PI is positive."""
     rng = np.random.RandomState(seed)
     n = len(X)
     n_train = max(3, min(n - 2, int(n * STABILITY_SUBSAMPLE_FRAC)))
@@ -393,8 +389,7 @@ def bootstrap_stability(pipeline, X, y, n_bootstrap, seed):
         try:
             fitted = clone(pipeline).fit(X.iloc[train], y[train])
             pi = permutation_importance(
-                fitted, X.iloc[test], y[test],
-                n_repeats=N_REPEATS_PI_STABILITY,
+                fitted, X.iloc[test], y[test], n_repeats=N_REPEATS_PI_STABILITY,
                 random_state=rng.randint(1_000_000), scoring="r2"
             )
             counts += pi.importances_mean > 0
@@ -413,7 +408,6 @@ def raw_shap_oof(pipeline, X, y, cv):
     """OOF SHAP values aggregated from one-hot columns to raw predictors."""
     if not HAVE_SHAP:
         return None, ["SHAP is not installed; SHAP outputs were skipped."]
-
     rng = np.random.RandomState(RANDOM_STATE)
     output = pd.DataFrame(np.nan, index=X.index, columns=X.columns)
     notes = []
@@ -430,7 +424,6 @@ def raw_shap_oof(pipeline, X, y, cv):
             values = np.asarray(explanation.values, float)
             if values.ndim != 2 or values.shape[1] != len(transformed):
                 raise RuntimeError(f"Unexpected SHAP shape {values.shape}")
-
             mapping = []
             for name in transformed:
                 if name in X.columns:
@@ -444,46 +437,51 @@ def raw_shap_oof(pipeline, X, y, cv):
                     output.loc[X.index[test], raw] = values[:, indices].sum(axis=1)
         except Exception as exc:
             notes.append(f"OOF SHAP fold {fold} failed: {exc!r}")
-
     return (None, notes) if output.notna().sum().sum() == 0 else (output, notes)
 
 
-def logo_analysis(df, rows, features, groups, y, baseline_pred, cv):
-    base_mad = scaled_mad(y - baseline_pred)
-    base_ve = variance_explained(y, baseline_pred)
+def logo_analysis(df_features, features, groups, y):
+    """Leave-one-group-out refits over N_LOGO_REPEATS repeated partitions.
+
+    For each partition, the full model and every reduced model use the same
+    folds, and the changes are computed as paired differences. Mean and SD are
+    taken over the repeated partitions.
+    """
     by_group = {}
     for feature in features:
         by_group.setdefault(groups[feature], []).append(feature)
 
-    result = []
-    for group, removed in sorted(by_group.items()):
-        remaining = [c for c in features if c not in set(removed)]
-        if not remaining:
-            continue
-        X_minus, pipe_minus = build_pipeline(df.loc[rows, remaining])
-        pred = single_oof(pipe_minus, X_minus, y, cv)
-        minus_mad = scaled_mad(y - pred)
-        result.append({
-            "Group": group,
-            "Features removed": len(removed),
-            "OOF variance explained, all": base_ve,
-            "OOF variance explained, minus group": variance_explained(y, pred),
-            "Unexplained scaled MAD, all (Ma)": base_mad,
-            "Unexplained scaled MAD, minus group (Ma)": minus_mad,
-            "LOGO Δ scaled MAD (Ma)": minus_mad - base_mad,
-        })
-    columns = [
-        "Group", "Features removed", "OOF variance explained, all",
-        "OOF variance explained, minus group",
-        "Unexplained scaled MAD, all (Ma)",
-        "Unexplained scaled MAD, minus group (Ma)",
-        "LOGO Δ scaled MAD (Ma)",
-    ]
-    if not result:
-        return pd.DataFrame(columns=columns)
-    return pd.DataFrame(result, columns=columns).sort_values(
-        "LOGO Δ scaled MAD (Ma)", ascending=False
-    )
+    X_all, pipe_all = build_pipeline(df_features[features])
+    rows = []
+    for repeat in range(N_LOGO_REPEATS):
+        cv = KFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE + repeat)
+        base_pred = single_oof(pipe_all, X_all, y, cv)
+        base_ve, base_mad = variance_explained(y, base_pred), scaled_mad(y - base_pred)
+        for group, removed in sorted(by_group.items()):
+            remaining = [c for c in features if c not in set(removed)]
+            if not remaining:
+                continue
+            X_minus, pipe_minus = build_pipeline(df_features[remaining])
+            pred = single_oof(pipe_minus, X_minus, y, cv)
+            ve, smad = variance_explained(y, pred), scaled_mad(y - pred)
+            rows.append({
+                "Partition": repeat + 1, "Group": group, "Features removed": len(removed),
+                "OOF VE, all (%)": 100 * base_ve, "OOF VE, minus group (%)": 100 * ve,
+                "Loss of OOF VE (points)": 100 * (base_ve - ve),
+                "Unexplained σMAD, all (Ma)": base_mad,
+                "Unexplained σMAD, minus group (Ma)": smad,
+                "LOGO Δ σMAD (Ma)": smad - base_mad,
+            })
+    per_partition = pd.DataFrame(rows)
+    summary = per_partition.groupby("Group").agg(**{
+        "Features removed": ("Features removed", "first"),
+        "Loss of OOF VE, mean (points)": ("Loss of OOF VE (points)", "mean"),
+        "Loss of OOF VE, SD (points)": ("Loss of OOF VE (points)", "std"),
+        "LOGO Δ σMAD, mean (Ma)": ("LOGO Δ σMAD (Ma)", "mean"),
+        "LOGO Δ σMAD, SD (Ma)": ("LOGO Δ σMAD (Ma)", "std"),
+        "Partitions": ("Partition", "nunique"),
+    }).reset_index().sort_values("Loss of OOF VE, mean (points)", ascending=False)
+    return summary, per_partition
 
 
 def null_model(pipeline, X, y):
@@ -507,24 +505,42 @@ def null_model(pipeline, X, y):
     return null_metrics, null_stability
 
 
+def hyperparameter_sensitivity(df_features, features, y):
+    rows = []
+    for setting in HYPERPARAMETER_SETS:
+        X, pipe = build_pipeline(df_features[features], setting)
+        _, preds = repeated_oof(pipe, X, y, RANDOM_STATE)
+        metrics = repeat_metrics(y, preds)
+        _, _, importance = holdout_importance(pipe, X, y, RANDOM_STATE)
+        top = importance.Feature.head(4).tolist()
+        rows.append({
+            "Setting": setting["label"],
+            "Max depth": "unlimited" if setting["max_depth"] is None else setting["max_depth"],
+            "Learning rate": setting["learning_rate"],
+            "Boosting iterations": setting["max_iter"],
+            "OOF VE, mean (%)": 100 * metrics["OOF variance explained"].mean(),
+            "OOF VE, SD (%)": 100 * metrics["OOF variance explained"].std(ddof=1),
+            "Unexplained σMAD, mean (Ma)": metrics["Unexplained σMAD (Ma)"].mean(),
+            "Top 4 predictors (permutation importance)": "; ".join(top),
+        })
+        print(f"  {setting['label']}: OOF VE {rows[-1]['OOF VE, mean (%)']:.1f}%")
+    return pd.DataFrame(rows)
+
+
 # =============================================================================
 # PLOTS
 # =============================================================================
 def plot_oof(y, prediction, performance, path):
-    low = min(y.min(), prediction.min())
-    high = max(y.max(), prediction.max())
+    low, high = min(y.min(), prediction.min()), max(y.max(), prediction.max())
     pad = 0.05 * (high - low if high > low else 1)
     ve = performance.loc[performance.Metric == "OOF variance explained (%)"].iloc[0]
-    smad = performance.loc[performance.Metric == "Unexplained scaled MAD (Ma)"].iloc[0]
-
+    smad = performance.loc[performance.Metric == "Unexplained σMAD (Ma)"].iloc[0]
     fig, ax = plt.subplots(figsize=(6.5, 6))
     ax.scatter(y, prediction, s=22, alpha=0.55)
-    ax.plot([low - pad, high + pad], [low - pad, high + pad], "--")
-    ax.axhline(0, lw=0.8)
-    ax.axvline(0, lw=0.8)
-    ax.set(xlabel="Observed age residual (Ma)",
-           ylabel="Mean OOF-predicted residual (Ma)",
-           title="Repeated out-of-fold predictions",
+    ax.plot([low - pad, high + pad], [low - pad, high + pad], "--", color="0.4")
+    ax.axhline(0, lw=0.8, color="0.6")
+    ax.axvline(0, lw=0.8, color="0.6")
+    ax.set(xlabel="Observed age residual (Ma)", ylabel="Mean OOF-predicted age residual (Ma)",
            xlim=(low - pad, high + pad), ylim=(low - pad, high + pad))
     ax.text(0.03, 0.97,
             f"Variance explained: {ve['Real mean']:.1f} ± {ve['Real SD']:.1f}%\n"
@@ -542,12 +558,13 @@ def correlation_outputs(X, title, png_path):
     if not corr.empty:
         size = max(8, min(18, 0.35 * len(corr)))
         fig, ax = plt.subplots(figsize=(size, size))
-        image = ax.imshow(corr.values, aspect="auto", interpolation="nearest")
-        fig.colorbar(image, ax=ax, label=f"{CORR_METHOD} correlation")
+        image = ax.imshow(corr.values, aspect="auto", interpolation="nearest",
+                          cmap="RdBu_r", vmin=-1, vmax=1)
+        fig.colorbar(image, ax=ax, label=f"{CORR_METHOD.capitalize()} correlation")
         ax.set_xticks(range(len(corr)))
         ax.set_yticks(range(len(corr)))
-        ax.set_xticklabels(corr.columns, rotation=90, fontsize=7)
-        ax.set_yticklabels(corr.index, fontsize=7)
+        ax.set_xticklabels(corr.columns, rotation=90, fontsize=8)
+        ax.set_yticklabels(corr.index, fontsize=8)
         ax.set_title(title)
         fig.tight_layout()
         fig.savefig(png_path, dpi=300, bbox_inches="tight")
@@ -568,11 +585,10 @@ def plot_shap(shap_values, X, path):
             display[column] = codes.astype(float)
     plt.figure()
     shap.summary_plot(
-        shap_values[columns].to_numpy(float), display[columns],
-        feature_names=columns, max_display=min(N_TOP_SHAP, len(columns)),
-        plot_type="dot", show=False
+        shap_values[columns].to_numpy(float), display[columns], feature_names=columns,
+        max_display=min(N_TOP_SHAP, len(columns)), plot_type="dot", show=False
     )
-    plt.title("Out-of-fold SHAP contributions")
+    plt.xlabel("OOF SHAP value (Ma)")
     plt.tight_layout()
     plt.savefig(path, dpi=300, bbox_inches="tight")
     plt.close()
@@ -580,55 +596,43 @@ def plot_shap(shap_values, X, path):
 
 
 def plot_pdp(fitted, X_ref, feature, path):
-    """Plot a numeric PDP with KDE or a categorical PDP with counts."""
-    if is_numeric_dtype(X_ref[feature]):
-        values = pd.to_numeric(X_ref[feature], errors="coerce").dropna().to_numpy()
-        if len(values) < 5:
-            return False
-        low, high = np.percentile(values, [2, 98])
-        if low == high:
-            return False
-        grid = np.linspace(low, high, PDP_GRID_N)
-        means = []
-        for value in grid:
-            temp = X_ref.copy()
-            temp[feature] = value
-            means.append(np.mean(fitted.predict(temp)))
-        fig, ax = plt.subplots(figsize=(7.5, 4.8))
-        ax.plot(grid, means, lw=2)
-        ax.set(xlabel=feature, ylabel=f"Mean predicted {TARGET_COL}",
-               title=f"Partial dependence: {feature}")
-        ax.grid(alpha=0.3)
-        try:
-            from scipy.stats import gaussian_kde
-            kde = gaussian_kde(values, bw_method=KDE_BW)
-            xs = np.linspace(low, high, 300)
-            density = kde(xs)
-            density /= density.max() if density.max() > 0 else 1
-            ax2 = ax.twinx()
-            ax2.fill_between(xs, 0, density, alpha=0.2)
-            ax2.set(ylim=(0, 1.05), yticks=[])
-            ax2.set_ylabel("Normalized density")
-        except Exception:
-            pass
-    else:
-        counts = X_ref[feature].astype(object).value_counts(dropna=False)
-        categories = list(counts.index[:MAX_CATS_BAR])
-        means = []
-        for category in categories:
-            temp = X_ref.copy()
-            temp[feature] = category
-            means.append(np.mean(fitted.predict(temp)))
-        fig, ax = plt.subplots(figsize=(8.5, 5.2))
-        positions = np.arange(len(categories))
-        ax.bar(positions, means)
-        ax.set_xticks(positions)
-        ax.set_xticklabels([str(x)[:30] for x in categories], rotation=45, ha="right")
-        ax.set(ylabel=f"Mean predicted {TARGET_COL}", title=f"Partial dependence: {feature}")
-        ax.grid(axis="y", alpha=0.3)
-        ax2 = ax.twinx()
-        ax2.plot(positions, counts.loc[categories], marker="o", linestyle="None")
-        ax2.set_ylabel("Count")
+    """Numeric PDP (left axis) with the feature density (right axis, gray)."""
+    if not is_numeric_dtype(X_ref[feature]):
+        return False
+    values = pd.to_numeric(X_ref[feature], errors="coerce").dropna().to_numpy()
+    if len(values) < 5:
+        return False
+    low, high = np.percentile(values, [2, 98])
+    if low == high:
+        return False
+    grid = np.linspace(low, high, PDP_GRID_N)
+    means = []
+    for value in grid:
+        temp = X_ref.copy()
+        temp[feature] = value
+        means.append(np.mean(fitted.predict(temp)))
+    pdp_color, kde_color = "#1f4e9c", "0.55"
+    fig, ax = plt.subplots(figsize=(7.5, 4.8))
+    ax2 = ax.twinx()
+    try:
+        from scipy.stats import gaussian_kde
+        kde = gaussian_kde(values, bw_method=KDE_BW)
+        xs = np.linspace(low, high, 300)
+        density = kde(xs)
+        density /= density.max() if density.max() > 0 else 1
+        ax2.fill_between(xs, 0, density, color=kde_color, alpha=0.25, lw=0)
+    except Exception:
+        pass
+    ax2.set_ylim(0, 1.05)
+    ax2.set_ylabel("Normalized density", color=kde_color)
+    ax2.tick_params(axis="y", colors=kde_color)
+    ax.set_zorder(ax2.get_zorder() + 1)
+    ax.patch.set_visible(False)
+    ax.plot(grid, means, lw=2, color=pdp_color)
+    ax.set_xlabel(feature)
+    ax.set_ylabel("Predicted age residual (Ma)", color=pdp_color)
+    ax.tick_params(axis="y", colors=pdp_color)
+    ax.grid(alpha=0.3)
     fig.tight_layout()
     fig.savefig(path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -638,53 +642,50 @@ def plot_pdp(fitted, X_ref, feature, path):
 # =============================================================================
 # MAIN
 # =============================================================================
-def run_analysis():
-    """Execute the analysis after settings have been configured."""
-    os.makedirs(OUT_DIR, exist_ok=True)
+def load_input():
     workbook = pd.ExcelFile(INPUT_XLSX, engine="openpyxl")
     sheet = SHEET_NAME if SHEET_NAME is not None else workbook.sheet_names[0]
     if sheet not in workbook.sheet_names:
         raise KeyError(f"Worksheet {sheet!r} not found. Available: {workbook.sheet_names}")
-
-    df = pd.read_excel(INPUT_XLSX, sheet_name=sheet, engine="openpyxl", dtype=object)
+    df = pd.read_excel(INPUT_XLSX, sheet_name=sheet, engine="openpyxl")
     df.columns = [str(c).strip() for c in df.columns]
-    if AGE_COL not in df.columns:
-        raise KeyError(f"Required age column {AGE_COL!r} is missing. Available: {list(df.columns)}")
-    if PRINT_COLUMNS:
-        print("\n".join(df.columns))
-        return
+    df = df.rename(columns=INPUT_RENAME)
+    n_total = len(df)
+    if FILTER_COLUMN is not None:
+        df = df[df[FILTER_COLUMN].astype(str).str.strip().str.lower() == str(FILTER_VALUE).lower()]
+    df = df.reset_index(drop=True)
+    missing = [c for c in PREDICTORS if c not in df.columns]
+    if missing:
+        raise KeyError(f"Predictors missing from the input: {missing}")
+    leak = sorted(set(PREDICTORS) & set(LEAKAGE_COLUMNS))
+    if leak:
+        raise ValueError(f"Age-defining columns listed as predictors: {leak}")
+    df = coerce_input_types(df, PREDICTORS)
+    return df, sheet, n_total
 
-    excluded = set(EXCLUDE_COLUMNS_EXACT + [AGE_COL])
-    if AGE_UNC_COL is not None:
-        excluded.add(AGE_UNC_COL)
-    df = coerce_input_types(df, excluded)
-    df[TARGET_COL] = pd.to_numeric(df[AGE_COL], errors="coerce") - REF_AGE_MA
 
-    forbidden = {AGE_COL, TARGET_COL, "_ref_age_used_ma", *EXCLUDE_COLUMNS_EXACT}
-    if AGE_UNC_COL is not None:
-        forbidden.add(AGE_UNC_COL)
-    candidates = [c for c in df.columns if c not in forbidden]
-    features = [c for c in candidates if df[c].notna().any() and df[c].nunique(dropna=True) > 1]
+def run_variant(name, df, sheet, n_total):
+    spec = VARIANTS[name]
+    age_col, unc_col = spec["age_col"], spec["age_unc_col"]
+    if age_col not in df.columns or pd.to_numeric(df[age_col], errors="coerce").notna().sum() < N_SPLITS:
+        print(f"\nVariant {name!r} skipped: date column {age_col!r} is missing or empty.")
+        return None
+
+    out_dir = os.path.join(OUT_DIR, name)
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"\n=== Variant {name}: {spec['description']}")
+
+    target = pd.to_numeric(df[age_col], errors="coerce") - REF_AGE_MA
+    rows = df.index[target.notna()]
+    y = target.loc[rows].to_numpy(float)
+    candidates = [c for c in PREDICTORS if c not in spec["drop_predictors"]]
+    features = [c for c in candidates if df.loc[rows, c].notna().any()
+                and df.loc[rows, c].nunique(dropna=True) > 1]
     dropped = sorted(set(candidates) - set(features))
-    if not features:
-        raise ValueError("No usable predictors remain. Check the exclusions and input data.")
-
-    valid = pd.to_numeric(df[TARGET_COL], errors="coerce").notna()
-    rows = df.index[valid]
-    y = pd.to_numeric(df.loc[rows, TARGET_COL], errors="coerce").to_numpy(float)
-    if len(y) < N_SPLITS:
-        raise ValueError(f"N_SPLITS={N_SPLITS} exceeds the {len(y)} usable rows.")
-
-    X, pipeline = build_pipeline(df.loc[rows, features])
+    df_features = df.loc[rows, features]
+    X, pipeline = build_pipeline(df_features)
     groups = {feature: assign_group(feature) for feature in features}
-
-    high_cardinality = [
-        c for c in X if not is_numeric_dtype(X[c]) and X[c].nunique(dropna=True) / len(X) >= 0.5
-    ]
-    print(f"Input: {os.path.abspath(INPUT_XLSX)}")
-    print(f"Worksheet: {sheet}; rows used: {len(X)}; predictors: {len(features)}")
-    if high_cardinality:
-        print("WARNING: possible identifier-like categorical predictors: " + ", ".join(high_cardinality))
+    print(f"Rows used: {len(X)}; predictors: {len(features)}")
 
     print(f"Repeated OOF: {N_REPEATS_CV} x {N_SPLITS} folds")
     mean_oof, all_oof = repeated_oof(pipeline, X, y, RANDOM_STATE)
@@ -696,15 +697,13 @@ def run_analysis():
     importance_model, X_train, importance = holdout_importance(pipeline, X, y, RANDOM_STATE)
 
     print(f"Bootstrap stability: {N_BOOTSTRAP_STABILITY_PI} refits")
-    stability = bootstrap_stability(
-        pipeline, X, y, N_BOOTSTRAP_STABILITY_PI, RANDOM_STATE
-    )
+    stability = bootstrap_stability(pipeline, X, y, N_BOOTSTRAP_STABILITY_PI, RANDOM_STATE)
 
-    cv = KFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE)
-    baseline_single = single_oof(pipeline, X, y, cv)
-    logo = logo_analysis(df, rows, features, groups, y, baseline_single, cv)
+    print(f"LOGO: {N_LOGO_REPEATS} repeated partitions")
+    logo, logo_partitions = logo_analysis(df_features, features, groups, y)
 
     print("OOF SHAP" if HAVE_SHAP else "SHAP unavailable; continuing without it")
+    cv = KFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE)
     shap_oof, shap_notes = raw_shap_oof(pipeline, X, y, cv)
 
     null_metrics, null_stability = None, None
@@ -714,12 +713,14 @@ def run_analysis():
         null_metrics.insert(0, "Source", "Shuffled targets")
 
     performance = performance_table(real_metrics, null_metrics)
-    cv_repeats = pd.concat([real_metrics, null_metrics], ignore_index=True) if null_metrics is not None else real_metrics
+    cv_repeats = pd.concat([real_metrics, null_metrics], ignore_index=True) \
+        if null_metrics is not None else real_metrics
 
     feature_results = importance.merge(stability, on="Feature", how="left")
     feature_results.insert(1, "Group", feature_results.Feature.map(groups))
     if shap_oof is not None:
-        shap_summary = shap_oof.abs().mean().rename("Mean |OOF SHAP| (Ma)").rename_axis("Feature").reset_index()
+        shap_summary = shap_oof.abs().mean().rename("Mean |OOF SHAP| (Ma)") \
+            .rename_axis("Feature").reset_index()
         feature_results = feature_results.merge(shap_summary, on="Feature", how="left")
     else:
         feature_results["Mean |OOF SHAP| (Ma)"] = np.nan
@@ -731,127 +732,116 @@ def run_analysis():
     feature_results["Null stable"] = feature_results["Null bootstrap stability (PI > 0)"] >= STABILITY_THRESHOLD
     feature_results = feature_results.sort_values("Permutation importance (ΔR2)", ascending=False)
 
-    group_pi = feature_results.groupby("Group", as_index=False).agg(
-        **{
-            "Number of features": ("Feature", "count"),
-            "Total permutation importance (ΔR2)": ("Permutation importance (ΔR2)", "sum"),
-            "Stable features": ("Stable", "sum"),
-        }
-    )
-    group_results = group_pi.merge(logo, on="Group", how="outer").sort_values(
-        "LOGO Δ scaled MAD (Ma)", ascending=False
-    )
-
-    per_spot = pd.DataFrame({
-        "Source row index": rows,
-        "Excel row number": rows.to_numpy() + 2,
+    group_pi = feature_results.groupby("Group", as_index=False).agg(**{
+        "Number of features": ("Feature", "count"),
+        "Total permutation importance (ΔR2)": ("Permutation importance (ΔR2)", "sum"),
+        "Stable features": ("Stable", "sum"),
     })
-    if "Analysis Name" in df.columns:
-        per_spot["Analysis Name"] = df.loc[rows, "Analysis Name"].to_numpy()
-    per_spot[AGE_COL] = pd.to_numeric(df.loc[rows, AGE_COL], errors="coerce").to_numpy()
-    if AGE_UNC_COL is not None and AGE_UNC_COL in df.columns:
-        original_unc = pd.to_numeric(df.loc[rows, AGE_UNC_COL], errors="coerce")
-        per_spot[AGE_UNC_COL] = original_unc.to_numpy()
-        if "%" in AGE_UNC_COL or "percent" in AGE_UNC_COL.lower():
-            per_spot["Age uncertainty used (Ma)"] = (
-                original_unc.to_numpy() / 100 * np.abs(per_spot[AGE_COL].to_numpy())
-            )
-        else:
-            per_spot["Age uncertainty used (Ma)"] = original_unc.to_numpy()
-    per_spot[TARGET_COL] = y
+    group_results = group_pi.merge(logo, on="Group", how="outer") \
+        .sort_values("Loss of OOF VE, mean (points)", ascending=False)
+
+    per_spot = pd.DataFrame({"Input row": rows + 2})
+    if ID_COL in df.columns:
+        per_spot[ID_COL] = df.loc[rows, ID_COL].to_numpy()
+    per_spot[age_col] = pd.to_numeric(df.loc[rows, age_col], errors="coerce").to_numpy()
+    if unc_col is not None and unc_col in df.columns:
+        per_spot[unc_col] = pd.to_numeric(df.loc[rows, unc_col], errors="coerce").to_numpy()
+    per_spot[TARGET_LABEL] = y
     per_spot["OOF predicted residual (Ma)"] = mean_oof
-    per_spot["OOF prediction SD across repeats (Ma)"] = all_oof.std(
-        axis=0, ddof=1 if all_oof.shape[0] > 1 else 0
-    )
+    per_spot["OOF prediction SD across repeats (Ma)"] = all_oof.std(axis=0, ddof=1)
     per_spot["OOF unexplained residual (Ma)"] = y - mean_oof
-    per_spot["OOF predicted age (Ma)"] = REF_AGE_MA + mean_oof
 
-    tag = safe_name(sheet)
-    oof_png = os.path.join(OUT_DIR, f"{tag}_OOF_observed_vs_predicted.png")
-    plot_oof(y, mean_oof, performance, oof_png)
-
-    corr_png = os.path.join(OUT_DIR, f"{tag}_correlation_{CORR_METHOD}.png")
+    plot_oof(y, mean_oof, performance, os.path.join(out_dir, "OOF_observed_vs_predicted.png"))
     correlation = correlation_outputs(
-        X, f"{sheet}: numeric predictor correlations ({CORR_METHOD})", corr_png
-    )
-
-    shap_png = os.path.join(OUT_DIR, f"{tag}_SHAP_beeswarm_OOF.png")
-    plot_shap(shap_oof, X, shap_png)
-
-    pdp_dir = os.path.join(OUT_DIR, "PDPs")
+        X, f"Predictor correlations ({CORR_METHOD})",
+        os.path.join(out_dir, f"correlation_{CORR_METHOD}.png"))
+    plot_shap(shap_oof, X, os.path.join(out_dir, "SHAP_beeswarm_OOF.png"))
+    pdp_dir = os.path.join(out_dir, "PDPs")
     os.makedirs(pdp_dir, exist_ok=True)
     pdp_rows = []
-    top_features = feature_results.loc[
-        feature_results["Permutation importance (ΔR2)"] > 0, "Feature"
-    ].head(N_TOP_PDP)
-    for rank, feature in enumerate(top_features, 1):
+    top = feature_results.loc[feature_results["Permutation importance (ΔR2)"] > 0, "Feature"].head(N_TOP_PDP)
+    for rank, feature in enumerate(top, 1):
         path = os.path.join(pdp_dir, f"PDP_{rank}_{safe_name(feature)}.png")
-        pdp_rows.append({
-            "Rank": rank, "Feature": feature, "Written": plot_pdp(importance_model, X_train, feature, path),
-            "Path": path,
-        })
-    pdp_manifest = pd.DataFrame(pdp_rows)
+        pdp_rows.append({"Rank": rank, "Feature": feature,
+                         "Written": plot_pdp(importance_model, X_train, feature, path),
+                         "Path": path})
 
-    stable_real = int(feature_results.Stable.sum())
-    stable_null = int(feature_results["Null stable"].sum()) if RUN_NULL_MODEL else np.nan
     setup = pd.DataFrame([{
-        "Input workbook": os.path.abspath(INPUT_XLSX),
+        "Variant": name,
+        "Description": spec["description"],
+        "Input workbook": os.path.basename(INPUT_XLSX),
         "Worksheet": sheet,
-        "Age column": AGE_COL,
-        "Age uncertainty column": AGE_UNC_COL,
-        "Reference age (Ma)": REF_AGE_MA,
-        "Rows total": len(df),
+        "Rows in sheet": n_total,
+        "Rows passing filter": len(df),
         "Rows used": len(X),
+        "Date column": age_col,
+        "Reference age (Ma)": REF_AGE_MA,
         "Predictors used": len(features),
+        "Predictors removed for this variant": ", ".join(spec["drop_predictors"]),
         "Dropped all-missing/constant predictors": ", ".join(dropped),
-        "CV folds": N_SPLITS,
-        "CV repeats": N_REPEATS_CV,
+        "CV folds × repeats": f"{N_SPLITS} × {N_REPEATS_CV}",
         "PI/PDP holdout fraction": TEST_SIZE,
         "Permutation repeats": N_REPEATS_PI,
-        "PI stability bootstraps": N_BOOTSTRAP_STABILITY_PI,
+        "Stability refits (half samples)": N_BOOTSTRAP_STABILITY_PI,
         "Stability threshold": STABILITY_THRESHOLD,
-        "Stable real features": stable_real,
-        "Stable null features": stable_null,
+        "Stable real features": int(feature_results.Stable.sum()),
+        "Stable null features": int(feature_results["Null stable"].sum()) if RUN_NULL_MODEL else np.nan,
+        "LOGO partitions": N_LOGO_REPEATS,
         "Null shuffles": N_NULL_SHUFFLES if RUN_NULL_MODEL else 0,
-        "SHAP available": HAVE_SHAP,
         "Model": "HistGradientBoostingRegressor",
         "HGB max depth": HGB_MAX_DEPTH,
         "HGB learning rate": HGB_LEARNING_RATE,
         "HGB max iterations": HGB_MAX_ITER,
-        "Interpretation note": "Predictions identify associations; they are not corrected ages.",
+        "Random state": RANDOM_STATE,
+        "scikit-learn version": sklearn.__version__,
+        "SHAP version": getattr(shap, "__version__", "not installed"),
+        "numpy / pandas versions": f"{np.__version__} / {pd.__version__}",
     }])
 
-    output_xlsx = os.path.join(OUT_DIR, f"{tag}_ML_overdispersion_results.xlsx")
+    output_xlsx = os.path.join(out_dir, f"ML_results_{name}.xlsx")
     with pd.ExcelWriter(output_xlsx, engine="openpyxl") as writer:
-        setup.to_excel(writer, sheet_name="Setup", index=False)
+        setup.T.reset_index().rename(columns={"index": "Setting", 0: "Value"}) \
+            .to_excel(writer, sheet_name="Setup", index=False)
         performance.to_excel(writer, sheet_name="Performance", index=False)
         cv_repeats.to_excel(writer, sheet_name="CV_Repeats", index=False)
         per_spot.to_excel(writer, sheet_name="Per_Spot", index=False)
         feature_results.to_excel(writer, sheet_name="Feature_Results", index=False)
         group_results.to_excel(writer, sheet_name="Group_Results", index=False)
-        pdp_manifest.to_excel(writer, sheet_name="PDP_Manifest", index=False)
+        logo_partitions.to_excel(writer, sheet_name="LOGO_Partitions", index=False)
+        pd.DataFrame(pdp_rows).to_excel(writer, sheet_name="PDP_Manifest", index=False)
         if not correlation.empty:
             correlation.reset_index(names="Feature").to_excel(writer, sheet_name="Correlations", index=False)
         if shap_oof is not None:
-            shap_oof.reset_index(names="Source row index").to_excel(writer, sheet_name="OOF_SHAP", index=False)
+            shap_out = shap_oof.copy()
+            if ID_COL in df.columns:
+                shap_out.insert(0, ID_COL, df.loc[rows, ID_COL].to_numpy())
+            shap_out.to_excel(writer, sheet_name="OOF_SHAP", index=False)
         if shap_notes:
             pd.DataFrame({"Notes": shap_notes}).to_excel(writer, sheet_name="SHAP_Notes", index=False)
 
     ve = performance.loc[performance.Metric == "OOF variance explained (%)"].iloc[0]
-    smad = performance.loc[performance.Metric == "Unexplained scaled MAD (Ma)"].iloc[0]
-    print("\nCore results")
-    print(f"  OOF variance explained: {ve['Real mean']:.2f} ± {ve['Real SD']:.2f}%")
-    print(f"  OOF unexplained scaled MAD: {smad['Real mean']:.3f} ± {smad['Real SD']:.3f} Ma")
-    print(f"  Stable real features: {stable_real}")
-    if RUN_NULL_MODEL:
-        print(f"  Stable null features: {stable_null}")
-    print("\nOutputs")
-    print(f"  Workbook: {os.path.abspath(output_xlsx)}")
-    print(f"  Figures:  {os.path.abspath(OUT_DIR)}")
+    smad = performance.loc[performance.Metric == "Unexplained σMAD (Ma)"].iloc[0]
+    print(f"OOF variance explained: {ve['Real mean']:.2f} ± {ve['Real SD']:.2f}%")
+    print(f"Unexplained σMAD: {smad['Real mean']:.3f} ± {smad['Real SD']:.3f} Ma")
+    print(f"Workbook: {os.path.abspath(output_xlsx)}")
+    return {"df_features": df_features, "features": features, "y": y}
+
+
+def run_analysis():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    df, sheet, n_total = load_input()
+    print(f"Input: {os.path.abspath(INPUT_XLSX)} [{sheet}]; rows after filter: {len(df)} of {n_total}")
+    first = None
+    for name in RUN_VARIANTS:
+        result = run_variant(name, df, sheet, n_total)
+        first = first or result
+    if RUN_HYPERPARAMETER_SENSITIVITY and first is not None:
+        print("\n=== Hyperparameter sensitivity (first variant)")
+        table = hyperparameter_sensitivity(first["df_features"], first["features"], first["y"])
+        table.to_excel(os.path.join(OUT_DIR, "Hyperparameter_sensitivity.xlsx"), index=False)
 
 
 def main():
-    """Run the analysis with a controlled numerical thread count."""
     if N_COMPUTE_THREADS is None:
         run_analysis()
     else:
@@ -861,6 +851,4 @@ def main():
 
 if __name__ == "__main__":
     warnings.filterwarnings("ignore")
-    np.seterr(all="warn")
-    np.seterrcall(None)
     main()
